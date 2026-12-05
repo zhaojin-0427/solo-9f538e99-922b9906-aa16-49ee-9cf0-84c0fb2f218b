@@ -60,9 +60,14 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .badge.insert { background: #e2f7ec; color: #167a43; }
 .badge.update { background: #fff3dd; color: #a06a12; }
 .badge.delete { background: #fde6e6; color: #b43535; }
-.badge.init, .badge.review, .badge.fork, .badge.execute, .badge.handout {
+.badge.init, .badge.review, .badge.fork, .badge.execute, .badge.handout, .badge.drill {
   background: #eceff6; color: #4a5670;
 }
+.badge.a { background: #e2f7ec; color: #167a43; }
+.badge.b { background: #e3f0ff; color: #1f5fae; }
+.badge.sys { background: #f3eaff; color: #6a3fb5; }
+tr.row-err { background: #fdf1f1; }
+tr.row-err code { color: #b43535; }
 
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 table th, table td { border: 1px solid #e1e6f0; padding: 7px 10px; text-align: left; }

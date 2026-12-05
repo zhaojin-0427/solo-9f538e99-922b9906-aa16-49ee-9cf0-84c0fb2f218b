@@ -50,8 +50,26 @@
   {% endfor %}
   <div class="row" style="margin-top:12px">
     <button class="btn primary" onclick="openFork('{{ branch.id }}', {{ seq }})">从此节点另开分支</button>
+    <button class="btn primary" onclick="openDrill('{{ branch.id }}', {{ seq }})">从此节点开事务演练</button>
+    <a class="btn" href="{{ url_for('drills_page') }}">前往演练列表</a>
   </div>
 </section>
+
+<div id="drill-modal" class="modal hidden">
+  <div class="modal-box">
+    <h3>从节点 #{{ seq }} 开一场事务演练</h3>
+    <p class="muted small">
+      系统会复制该节点快照生成<b>独立练习库</b>（原分支数据不受影响），并打开 A、B
+      两个真实 SQLite 连接：A 开写事务逐条 INSERT/UPDATE/DELETE 后提交或回滚；
+      B 可单条 SELECT，也可在读事务里反复查，观察 WAL 快照隔离。
+    </p>
+    <input id="drill-name" type="text" placeholder="演练名称（可留空，自动生成）">
+    <div class="row right">
+      <button class="btn" onclick="closeDrill()">取消</button>
+      <button class="btn primary" id="btn-create-drill">创建并进入演练</button>
+    </div>
+  </div>
+</div>
 
 <div id="fork-modal" class="modal hidden">
   <div class="modal-box">

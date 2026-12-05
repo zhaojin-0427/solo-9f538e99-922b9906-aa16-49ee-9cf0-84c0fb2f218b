@@ -25,8 +25,18 @@ class SQLError(Exception):
 # ---------------------------------------------------------------------------
 # 连接
 # ---------------------------------------------------------------------------
-def connect(path: str | Path, *, authorizer: bool = False) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+def connect(path: str | Path, *, authorizer: bool = False,
+            cross_thread: bool = False) -> sqlite3.Connection:
+    """打开一个 sqlite 连接。
+
+    cross_thread=True 时允许连接在不同 Flask 工作线程间复用
+    （演练连接随演练会话长期保存在进程内，由会话锁串行化访问）。
+    固定使用 WAL 日志模式：读写不互斥，且每个读事务持有一致性快照，
+    这是事务演练演示的基础。
+    """
+    conn = sqlite3.connect(
+        str(path), timeout=30, isolation_level=None,
+        check_same_thread=not cross_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode = WAL;")
@@ -56,14 +66,16 @@ def _authorizer(action: int, arg1: str | None, arg2: str | None,
         if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT,
                       sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
             if arg1 not in TABLES:
-                # 抛受控异常而不是返回 DENY：DENY 会产生难懂的
-                # sqlite3.DatabaseError，这里统一转成可展示的 SQLError
-                raise SQLError(f"只允许访问样例三表，拒绝访问: {arg1}")
+                # sqlite3 会把回调内抛出的 Python 异常重新包成原生
+                # DatabaseError，因此这里返回 DENY，由执行处统一捕获
+                # 并转成可展示的 SQLError
+                return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
     # 函数调用：只放行确定性的普通函数（随机类已在关键字层拦截）
     if action == sqlite3.SQLITE_FUNCTION:
         return sqlite3.SQLITE_OK
-    raise SQLError("该 SQL 操作不在允许范围内（仅 SELECT/INSERT/UPDATE/DELETE 三表操作）。")
+    # 其余动作（含 sqlite_master 读取、PRAGMA、ATTACH、DDL 等）一律拒绝
+    return sqlite3.SQLITE_DENY
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +105,44 @@ def validate_sql(sql: str) -> str:
         if re.search(rf"(?<![a-z0-9_]){re.escape(kw)}(?![a-z0-9_])", lowered):
             raise SQLError(f"语句包含不允许的关键字/函数: {kw.upper()}")
     return stripped
+
+
+def validate_writer_sql(sql: str) -> str:
+    """演练 A 连接：只接受单条 INSERT / UPDATE / DELETE（事务由外层显式控制）。"""
+    safe_sql = validate_sql(sql)
+    action = safe_sql.split(None, 1)[0].upper()
+    if action == "SELECT":
+        raise SQLError("A 连接负责写操作，请执行 INSERT / UPDATE / DELETE；查询请交给 B 连接。")
+    return safe_sql
+
+
+def validate_reader_sql(sql: str) -> str:
+    """演练 B 连接：只接受单条 SELECT。"""
+    safe_sql = validate_sql(sql)
+    action = safe_sql.split(None, 1)[0].upper()
+    if action != "SELECT":
+        raise SQLError("B 连接只读，只允许执行 SELECT 查询。")
+    return safe_sql
+
+
+def run_select(conn: sqlite3.Connection, sql: str) -> QueryResult:
+    """在当前连接（可能正处于读事务中）执行一条 SELECT，结果上限 500 行。"""
+    safe_sql = validate_reader_sql(sql)
+    try:
+        cur = conn.execute(safe_sql)
+    except sqlite3.Error as exc:
+        # 授权器 DENY、约束/锁等底层错误统一转成可展示的受控错误
+        raise SQLError(f"查询执行失败：{exc}") from exc
+    fetched = cur.fetchmany(MAX_SELECT_ROWS + 1)
+    truncated = len(fetched) > MAX_SELECT_ROWS
+    fetched = fetched[:MAX_SELECT_ROWS]
+    columns = [d[0] for d in cur.description] if cur.description else []
+    return QueryResult(
+        columns=columns,
+        rows=[list(r) for r in fetched],
+        row_count=len(fetched),
+        truncated=truncated,
+    )
 
 
 @dataclass

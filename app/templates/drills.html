@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}事务演练列表{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>事务演练</h2>
+  <p class="muted small">
+    每场演练使用一个独立练习库（从分支节点快照复制），A、B 各持一个真实 SQLite 连接：
+    A 在写事务里逐条执行 INSERT / UPDATE / DELETE 后提交或回滚；B 可单条 SELECT，
+    也可开读事务反复查，直观看到 WAL 模式下的快照隔离。演练改动<b>只入练习库</b>，
+    结束即释放；原分支可随时切回续写。
+  </p>
+  {% if not drills %}
+    <p class="muted">还没有演练。请到
+      <a href="{{ url_for('index') }}">分支与执行</a> 的任一节点「回看」页开启第一场演练。</p>
+  {% else %}
+  <table class="steps">
+    <thead>
+      <tr><th>名称</th><th>起点</th><th>状态</th><th>创建时间</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+    {% for d in drills %}
+      <tr>
+        <td><strong>{{ d.name }}</strong><br><span class="muted small">{{ d.id }}</span></td>
+        <td>
+          <a href="{{ url_for('review_page', branch_id=d.origin_branch_id, seq=d.origin_seq) }}">
+            {{ d.origin_branch_name }} #{{ d.origin_seq }}
+          </a>
+        </td>
+        <td>
+          {% if d.status == 'finished' %}
+            <span class="badge handout">已结束（练习库已释放）</span>
+          {% elif d.live %}
+            <span class="badge insert">进行中</span>
+          {% else %}
+            <span class="badge update">已中断（可恢复 / 重开）</span>
+          {% endif %}
+        </td>
+        <td class="small muted">{{ d.created_at | dt }}</td>
+        <td class="nowrap">
+          <a class="btn small primary" href="{{ url_for('drill_page', drill_id=d.id) }}">
+            {{ '查看记录' if d.status == 'finished' else '进入演练' }}
+          </a>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endblock %}

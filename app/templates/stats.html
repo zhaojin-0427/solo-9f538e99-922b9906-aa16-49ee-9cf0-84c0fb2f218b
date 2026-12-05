@@ -21,6 +21,8 @@
           <td>现场新执行，不计重跑</td></tr>
       <tr><td>HANDOUT 讲义</td><td>{{ stats.rerun_by_kind.get('HANDOUT', 0) }}</td>
           <td>只冻结结果，不重跑</td></tr>
+      <tr><td>DRILL 事务演练</td><td>{{ stats.rerun_by_kind.get('DRILL', 0) }}</td>
+          <td>演练在独立练习库进行，不重放分支语句</td></tr>
     </tbody>
   </table>
 

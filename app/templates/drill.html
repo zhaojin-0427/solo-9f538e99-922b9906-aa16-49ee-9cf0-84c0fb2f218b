@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+{% block title %}演练：{{ data.drill.name }}{% endblock %}
+{% block content %}
+{% set d = data.drill %}
+<a class="back-link" href="{{ url_for('drills_page') }}">← 返回演练列表</a>
+<section class="card">
+  <h2>事务演练 · {{ d.name }}
+    <span class="muted small">ID：{{ d.id }}</span>
+  </h2>
+  <div class="notice">
+    起点：分支「{{ data.origin_branch_name }}」节点 #{{ d.origin_seq }} 的快照；
+    练习库独立保存于 <code>{{ d.db_path }}</code>，演练改动<b>只入练习库</b>，
+    原分支不受影响，可随时切回
+    <a href="{{ url_for('review_page', branch_id=d.origin_branch_id, seq=d.origin_seq) }}">原节点</a>
+    续写分支后再回来。
+  </div>
+
+  {% if d.status == 'finished' %}
+    <p><span class="badge handout">已结束</span>
+       练习库已于 {{ d.finished_at | dt }} 释放；以下为该演练的完整操作记录。</p>
+  {% elif data.session is none %}
+    <div class="error-box">
+      {% if data.missing_db %}
+      <b>练习库文件已不存在</b>（可能被外部清理），无法恢复进度，只能从原节点重开。
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="btn-restart">从原节点 #{{ d.origin_seq }} 重开</button>
+      </div>
+      {% else %}
+      <b>该演练已中断</b>（例如进程重启）。SQLite 已自动回滚当时未提交的写事务，
+      已提交的内容仍保留在练习库中。可选择：
+      <div class="row" style="margin-top:10px">
+        <button class="btn primary" id="btn-resume">恢复当时进度（重开 A/B 连接续写）</button>
+        <button class="btn" id="btn-restart">从原节点 #{{ d.origin_seq }} 重开（丢弃练习库现状）</button>
+      </div>
+      {% endif %}
+    </div>
+  {% else %}
+    <p>
+      连接状态：
+      <span class="badge {{ 'insert' if data.session.a_in_tx else 'init' }}">
+        A 写事务：{{ '进行中' if data.session.a_in_tx else '未开启' }}</span>
+      <span class="badge {{ 'select' if data.session.b_in_tx else 'init' }}">
+        B 读事务：{{ '进行中' if data.session.b_in_tx else '未开启' }}</span>
+    </p>
+    <div class="row">
+      <button class="btn" id="btn-finish">结束演练（释放练习库）</button>
+    </div>
+  {% endif %}
+</section>
+
+{% if data.session is not none %}
+<section class="grid two-col">
+  {# ---------------- A：写连接 ---------------- #}
+  <div class="card">
+    <h2>🅰 连接 A · 写事务</h2>
+    <p class="muted small">
+      先「开启写事务」（BEGIN IMMEDIATE），再逐条执行选课表的
+      INSERT / UPDATE / DELETE；未提交前 B 看不到这些改动。
+    </p>
+    <div class="row">
+      <button class="btn primary" id="btn-a-begin">开启写事务</button>
+      <button class="btn primary" id="btn-a-commit">提交 COMMIT</button>
+      <button class="btn" id="btn-a-rollback">回滚 ROLLBACK</button>
+    </div>
+    <textarea id="a-sql" rows="4"
+      placeholder="只接受单条 INSERT / UPDATE / DELETE，例如：&#10;INSERT INTO enrollment (sno, cno) VALUES ('S003', 'C01')"></textarea>
+    <div class="row">
+      <button class="btn primary" id="btn-a-exec">执行写语句（不自动提交）</button>
+      <span id="a-msg" class="msg"></span>
+    </div>
+  </div>
+
+  {# ---------------- B：只读连接 ---------------- #}
+  <div class="card">
+    <h2>🅱 连接 B · 只读查询</h2>
+    <p class="muted small">
+      不开事务时每条 SELECT 都是自动提交，读最新已提交数据；
+      「开启读事务」后反复查询都停留在第一次查询的快照，
+      直到「结束读事务」再查才能看到新名单。
+    </p>
+    <div class="row">
+      <button class="btn primary" id="btn-b-begin">开启读事务</button>
+      <button class="btn" id="btn-b-end">结束读事务</button>
+      <button class="btn" id="btn-b-roster">一键查看选课名单</button>
+    </div>
+    <textarea id="b-sql" rows="4"
+      placeholder="只接受单条 SELECT，例如：&#10;SELECT sno, cno FROM enrollment ORDER BY sno"></textarea>
+    <div class="row">
+      <button class="btn primary" id="btn-b-query">执行查询</button>
+      <span id="b-msg" class="msg"></span>
+    </div>
+    <div id="b-result" class="table-wrap hidden"></div>
+  </div>
+</section>
+{% endif %}
+
+{% if data.tables %}
+<section class="card">
+  <h2>练习库最新已提交状态
+    <span class="muted small">（独立短连接读取，不受 A/B 连接事务状态影响）</span>
+  </h2>
+  {% for tname, t in data.tables.items() %}
+  <h3 class="table-title">{{ tname }} <span class="muted small">{{ t.row_count }} 行</span></h3>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr>{% for c in t.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+      <tbody>
+      {% for row in t.rows %}
+        <tr>{% for v in row %}<td>{{ '' if v is none else v }}</td>{% endfor %}</tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>演练操作记录（按时间顺序）</h2>
+  <table class="steps">
+    <thead><tr><th>#</th><th>连接</th><th>动作</th><th>语句 / 说明</th><th>结果</th></tr></thead>
+    <tbody>
+    {% for a in data.actions %}
+      <tr class="{{ '' if a.ok else 'row-err' }}">
+        <td>{{ a.seq }}</td>
+        <td><span class="badge {{ a.role | lower }}">{{ a.role }}</span></td>
+        <td>{{ a.kind }}</td>
+        <td class="sql-cell">
+          {% if a.sql %}<code>{{ a.sql }}</code>{% endif %}
+          {% if a.detail %}<div class="muted small">{{ a.detail }}</div>{% endif %}
+        </td>
+        <td class="small">
+          {% if not a.ok %}<span class="msg err">失败</span>
+          {% elif a.kind in ('EXECUTE',) %}影响 {{ a.changes }} 行
+          {% elif a.query %}{{ a.query.row_count }} 行
+          {% else %}—{% endif %}
+        </td>
+      </tr>
+      {% if a.query %}
+      <tr>
+        <td colspan="5">
+          <div class="table-wrap">
+            <table class="data">
+              <thead><tr>{% for c in a.query.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+              <tbody>
+              {% for row in a.query.rows %}
+                <tr>{% for v in row %}<td>{{ '' if v is none else v }}</td>{% endfor %}</tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </td>
+      </tr>
+      {% endif %}
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<script>window.DRILL_ID = {{ data.drill.id | tojson }};</script>
+{% endblock %}

@@ -87,3 +87,5 @@ META_DB = "meta.sqlite3"
 SEED_DB = "seed.sqlite3"
 BRANCHES_DIR = "branches"
 SNAPSHOTS_DIR = "snapshots"
+# 事务演练练习库目录（每个演练一个独立 sqlite 文件，结束即删除）
+PRACTICE_DIR = "practice"

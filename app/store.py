@@ -8,7 +8,15 @@ import time
 import uuid
 from pathlib import Path
 
-from .constants import META_DB, SEED_DB, SNAPSHOTS_DIR, BRANCHES_DIR, TABLES, data_dir
+from .constants import (
+    META_DB,
+    SEED_DB,
+    SNAPSHOTS_DIR,
+    BRANCHES_DIR,
+    PRACTICE_DIR,
+    TABLES,
+    data_dir,
+)
 from .database import (
     SQLError,
     QueryResult,
@@ -18,6 +26,7 @@ from .database import (
     execute_statement,
     init_sample_db,
 )
+from .drill import ROSTER_SQL, DrillSession
 
 META_SCHEMA = """
 CREATE TABLE IF NOT EXISTS branches (
@@ -67,6 +76,31 @@ CREATE TABLE IF NOT EXISTS handout_items (
     sql TEXT NOT NULL,
     query_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS drills (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    origin_branch_id TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL,
+    db_path TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    interrupted INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE TABLE IF NOT EXISTS drill_actions (
+    id TEXT PRIMARY KEY,
+    drill_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    sql TEXT NOT NULL DEFAULT '',
+    ok INTEGER NOT NULL DEFAULT 1,
+    changes INTEGER NOT NULL DEFAULT 0,
+    query_json TEXT,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    UNIQUE (drill_id, seq)
+);
 """
 
 
@@ -82,10 +116,15 @@ class Store:
         self.seed_path = self.root / SEED_DB
         self.branches_dir = self.root / BRANCHES_DIR
         self.snapshots_dir = self.root / SNAPSHOTS_DIR
+        self.practice_dir = self.root / PRACTICE_DIR
+        # 进行中的演练：drill_id -> DrillSession（仅进程内，重启后按元数据恢复）
+        self.sessions: dict[str, DrillSession] = {}
         self.branches_dir.mkdir(parents=True, exist_ok=True)
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        self.practice_dir.mkdir(parents=True, exist_ok=True)
         self._init_meta()
         self._init_seed_and_main_branch()
+        self._recover_drills()
 
     # ------------------------------------------------------------------
     # 初始化
@@ -394,6 +433,8 @@ class Store:
     # ------------------------------------------------------------------
     def create_handout(self, title: str, items: list[dict]) -> dict:
         with self.lock:
+            if not isinstance(items, list):
+                raise SQLError("讲义条目格式非法。")
             if len(items) != 2:
                 raise SQLError("讲义必须且只能选择两个查询步骤。")
             if not title or not title.strip():
@@ -401,7 +442,13 @@ class Store:
             frozen = []
             branch_ids = set()
             for pos, spec in enumerate(items, start=1):
-                step = self.get_step(spec["branch_id"], int(spec["seq"]))
+                if not isinstance(spec, dict) or "branch_id" not in spec or "seq" not in spec:
+                    raise SQLError(f"第 {pos} 个讲义条目格式非法。")
+                try:
+                    seq = int(spec["seq"])
+                except (TypeError, ValueError):
+                    raise SQLError(f"第 {pos} 个讲义条目的节点序号非法。")
+                step = self.get_step(spec["branch_id"], seq)
                 if step["action"] != "SELECT":
                     raise SQLError(f"第 {pos} 项不是 SELECT 查询，无法制讲义。")
                 branch = self.get_step_branch(spec["branch_id"])
@@ -517,3 +564,383 @@ class Store:
             "retained_bytes": snapshot_bytes + seed_bytes,
             "working_bytes": working_bytes,
         }
+
+    # ==================================================================
+    # 事务演练（A 写连接 / B 读连接，共享一个练习库）
+    # ==================================================================
+    def _practice_db(self, drill_id: str) -> Path:
+        return self.practice_dir / f"{drill_id}.sqlite3"
+
+    def shutdown(self) -> None:
+        """关闭全部演练长连接（进程退出或测试模拟重启前调用）。
+
+        未提交的写事务由 SQLite 在连接关闭时自动回滚，已提交内容保留。
+        """
+        with self.lock:
+            for session in list(self.sessions.values()):
+                session.close()
+            self.sessions.clear()
+
+    def _recover_drills(self) -> None:
+        """进程启动时：把仍处于 active 的演练标记为中断（连接不预开，按需恢复）。"""
+        with self.lock:
+            conn = self._meta_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT id FROM drills WHERE status='active'").fetchall()
+                now = time.time()
+                for r in rows:
+                    conn.execute(
+                        "UPDATE drills SET interrupted=1 WHERE id=?", (r["id"],))
+                    conn.execute(
+                        "INSERT INTO events (id, kind, branch_id, step_id, "
+                        "statements_rerun, detail, created_at) VALUES "
+                        "(?, 'DRILL', NULL, NULL, 0, ?, ?)",
+                        (_new_id("ev"), f"演练 {r['id']} 随进程重启被标记为中断", now))
+                    conn.execute(
+                        "INSERT INTO drill_actions (id, drill_id, seq, role, "
+                        "kind, detail, created_at) VALUES "
+                        "(?, ?, (SELECT COALESCE(MAX(seq),0)+1 FROM drill_actions d "
+                        "WHERE d.drill_id=?), 'SYS', 'INTERRUPTED', ?, ?)",
+                        (_new_id("da"), r["id"], r["id"],
+                         "进程重启：连接已关闭，未提交事务被 SQLite 自动回滚", now))
+            finally:
+                conn.close()
+
+    def _log_action(self, meta: sqlite3.Connection, drill_id: str, role: str,
+                    kind: str, *, sql: str = "", ok: bool = True,
+                    changes: int = 0, query: dict | None = None,
+                    detail: str = "") -> None:
+        now = time.time()
+        meta.execute(
+            "INSERT INTO drill_actions (id, drill_id, seq, role, kind, sql, "
+            "ok, changes, query_json, detail, created_at) VALUES "
+            "(?, ?, (SELECT COALESCE(MAX(seq),0)+1 FROM drill_actions d "
+            "WHERE d.drill_id=?), ?, ?, ?, ?, ?, ?, ?, ?)",
+            (_new_id("da"), drill_id, drill_id, role, kind, sql,
+             1 if ok else 0, changes,
+             json.dumps(query, ensure_ascii=False) if query else None,
+             detail, now))
+
+    def _get_drill_row(self, drill_id: str) -> sqlite3.Row:
+        conn = self._meta_conn()
+        try:
+            row = conn.execute(
+                "SELECT * FROM drills WHERE id=?", (drill_id,)).fetchone()
+            if not row:
+                raise SQLError("演练不存在。")
+            return row
+        finally:
+            conn.close()
+
+    def list_drills(self) -> list[dict]:
+        conn = self._meta_conn()
+        try:
+            rows = conn.execute(
+                "SELECT d.*, b.name AS origin_branch_name FROM drills d "
+                "JOIN branches b ON b.id=d.origin_branch_id "
+                "ORDER BY d.created_at DESC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["live"] = int(d["status"] == "active" and d["id"] in self.sessions)
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+    def list_drill_actions(self, drill_id: str) -> list[dict]:
+        conn = self._meta_conn()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM drill_actions WHERE drill_id=? ORDER BY seq",
+                (drill_id,)).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["query"] = json.loads(d["query_json"]) if d["query_json"] else None
+                d.pop("query_json", None)
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+    def create_drill(self, branch_id: str, seq: int, name: str) -> dict:
+        """从分支某节点的快照开一场新演练（练习库与原分支完全独立）。"""
+        with self.lock:
+            branch = self.get_branch(branch_id)
+            if seq < 0:
+                raise SQLError("节点序号非法。")
+            if not isinstance(name, str):
+                raise SQLError("演练名称必须是字符串。")
+            live = [s for s in self.list_steps(branch_id) if s["action"] != "INIT"]
+            if seq > len(live):
+                raise SQLError("起点节点超出分支长度。")
+            step = self.get_step(branch_id, seq)
+            title = name.strip() or f"演练：{branch['name']} 节点 #{seq}"
+
+            drill_id = _new_id("dr")
+            practice = self._practice_db(drill_id)
+            # 起点取自该节点快照：复制为独立练习库，原分支库不受任何影响
+            copy_db(Path(step["snapshot_path"]), practice)
+
+            meta = self._meta_conn()
+            try:
+                now = time.time()
+                meta.execute(
+                    "INSERT INTO drills (id, name, origin_branch_id, origin_seq, "
+                    "db_path, status, interrupted, created_at) VALUES "
+                    "(?, ?, ?, ?, ?, 'active', 0, ?)",
+                    (drill_id, title, branch_id, seq, str(practice), now))
+                self._log_action(
+                    meta, drill_id, "SYS", "CREATE",
+                    detail=f"从分支「{branch['name']}」节点 #{seq} 快照创建练习库")
+                meta.execute(
+                    "INSERT INTO events (id, kind, branch_id, step_id, "
+                    "statements_rerun, detail, created_at) VALUES "
+                    "(?, 'DRILL', ?, NULL, 0, ?, ?)",
+                    (_new_id("ev"), branch_id,
+                     f"开始事务演练「{title}」（起点 #{seq}）", now))
+            finally:
+                meta.close()
+
+            session = DrillSession(practice)
+            self.sessions[drill_id] = session
+            return {"drill_id": drill_id, "name": title}
+
+    def _active_session(self, drill_id: str) -> tuple[sqlite3.Row, DrillSession]:
+        with self.lock:
+            row = self._get_drill_row(drill_id)
+            if row["status"] != "active":
+                raise SQLError("演练已结束，请在列表页回看其操作记录。")
+            session = self.sessions.get(drill_id)
+            if session is None:
+                raise SQLError("演练处于中断状态，请先「恢复进度」或「从原节点重开」。")
+            return row, session
+
+    def resume_drill(self, drill_id: str) -> dict:
+        """恢复中断演练：重新打开练习库连接（已提交内容保留，未提交已回滚）。"""
+        with self.lock:
+            row = self._get_drill_row(drill_id)
+            if row["status"] != "active":
+                raise SQLError("演练已结束，无需恢复。")
+            if drill_id in self.sessions:
+                return {"drill_id": drill_id, "restarted": False}
+            practice = Path(row["db_path"])
+            if not practice.exists():
+                raise SQLError("练习库文件已不存在，无法恢复，请改为从原节点重开。")
+            session = DrillSession(practice)
+            self.sessions[drill_id] = session
+            meta = self._meta_conn()
+            try:
+                meta.execute(
+                    "UPDATE drills SET interrupted=0 WHERE id=?", (drill_id,))
+                self._log_action(
+                    meta, drill_id, "SYS", "RESUME",
+                    detail="恢复演练：重新打开 A/B 连接；已提交内容保留，"
+                           "未提交事务此前已被 SQLite 自动回滚")
+            finally:
+                meta.close()
+            return {"drill_id": drill_id, "restarted": False}
+
+    def restart_drill(self, drill_id: str) -> dict:
+        """从原节点重开：丢弃练习库现状，重新复制起点快照，连接全部换新。"""
+        with self.lock:
+            row = self._get_drill_row(drill_id)
+            if row["status"] != "active":
+                raise SQLError("演练已结束，不能重开。")
+            old = self.sessions.pop(drill_id, None)
+            if old is not None:
+                old.close()
+            practice = Path(row["db_path"])
+            if practice.exists():
+                practice.unlink()
+            for sidecar in (Path(str(practice) + "-wal"),
+                            Path(str(practice) + "-shm")):
+                if sidecar.exists():
+                    sidecar.unlink()
+            step = self.get_step(row["origin_branch_id"], row["origin_seq"])
+            copy_db(Path(step["snapshot_path"]), practice)
+            session = DrillSession(practice)
+            self.sessions[drill_id] = session
+
+            meta = self._meta_conn()
+            try:
+                meta.execute(
+                    "UPDATE drills SET interrupted=0 WHERE id=?", (drill_id,))
+                self._log_action(
+                    meta, drill_id, "SYS", "RESTART",
+                    detail=f"从原节点 #{row['origin_seq']} 快照重开，"
+                           "练习库已恢复到起点，之前的演练改动作废")
+            finally:
+                meta.close()
+            return {"drill_id": drill_id, "restarted": True}
+
+    def finish_drill(self, drill_id: str) -> None:
+        """结束演练：关闭连接并删除练习库（元数据与操作记录保留）。"""
+        with self.lock:
+            row = self._get_drill_row(drill_id)
+            if row["status"] != "active":
+                raise SQLError("演练已经结束。")
+            session = self.sessions.pop(drill_id, None)
+            if session is not None:
+                session.close()  # 未提交事务随连接关闭自动回滚
+            practice = Path(row["db_path"])
+            for p in (practice,
+                      Path(str(practice) + "-wal"),
+                      Path(str(practice) + "-shm")):
+                if p.exists():
+                    p.unlink()
+            meta = self._meta_conn()
+            try:
+                now = time.time()
+                meta.execute(
+                    "UPDATE drills SET status='finished', interrupted=0, "
+                    "finished_at=? WHERE id=?", (now, drill_id))
+                self._log_action(
+                    meta, drill_id, "SYS", "FINISH",
+                    detail="结束演练：练习库已释放（删除），分支数据自始至终不受影响")
+                meta.execute(
+                    "INSERT INTO events (id, kind, branch_id, step_id, "
+                    "statements_rerun, detail, created_at) VALUES "
+                    "(?, 'DRILL', NULL, NULL, 0, ?, ?)",
+                    (_new_id("ev"), f"结束演练「{row['name']}」，练习库已释放", now))
+            finally:
+                meta.close()
+
+    # ------------------------------------------------------------------
+    # A / B 操作（每个动作落一条 drill_actions，失败也记录）
+    # ------------------------------------------------------------------
+    def _record(self, drill_id: str, role: str, kind: str, **kw) -> None:
+        meta = self._meta_conn()
+        try:
+            self._log_action(meta, drill_id, role, kind, **kw)
+        finally:
+            meta.close()
+
+    def drill_a_begin(self, drill_id: str) -> None:
+        _, session = self._active_session(drill_id)
+        try:
+            session.a_begin()
+        except SQLError as exc:
+            self._record(drill_id, "A", "BEGIN", ok=False, detail=str(exc))
+            raise
+        self._record(drill_id, "A", "BEGIN", detail="A 开启写事务 BEGIN IMMEDIATE")
+
+    def drill_a_execute(self, drill_id: str, sql: str) -> dict:
+        _, session = self._active_session(drill_id)
+        try:
+            changes = session.a_execute(sql)
+        except SQLError as exc:
+            self._record(drill_id, "A", "EXECUTE", sql=sql.strip(), ok=False,
+                         detail=str(exc))
+            raise
+        self._record(drill_id, "A", "EXECUTE", sql=sql.strip(), changes=changes,
+                     detail=f"写事务内执行成功，影响 {changes} 行（尚未提交）")
+        return {"changes": changes}
+
+    def drill_a_commit(self, drill_id: str) -> None:
+        _, session = self._active_session(drill_id)
+        try:
+            session.a_commit()
+        except SQLError as exc:
+            self._record(drill_id, "A", "COMMIT", ok=False, detail=str(exc))
+            raise
+        self._record(drill_id, "A", "COMMIT", detail="A 提交写事务，改动对其他连接可见")
+
+    def drill_a_rollback(self, drill_id: str) -> None:
+        _, session = self._active_session(drill_id)
+        try:
+            session.a_rollback()
+        except SQLError as exc:
+            self._record(drill_id, "A", "ROLLBACK", ok=False, detail=str(exc))
+            raise
+        self._record(drill_id, "A", "ROLLBACK", detail="A 回滚写事务，本事务全部改动撤销")
+
+    def drill_b_begin_read(self, drill_id: str) -> None:
+        _, session = self._active_session(drill_id)
+        try:
+            session.b_begin_read()
+        except SQLError as exc:
+            self._record(drill_id, "B", "BEGIN_READ", ok=False, detail=str(exc))
+            raise
+        self._record(drill_id, "B", "BEGIN_READ",
+                     detail="B 开启读事务，首次查询时取得一致性快照")
+
+    def drill_b_end_read(self, drill_id: str) -> None:
+        _, session = self._active_session(drill_id)
+        try:
+            session.b_end_read()
+        except SQLError as exc:
+            self._record(drill_id, "B", "END_READ", ok=False, detail=str(exc))
+            raise
+        self._record(drill_id, "B", "END_READ",
+                     detail="B 结束读事务，快照释放；再查将读到最新已提交数据")
+
+    def drill_b_query(self, drill_id: str, sql: str) -> dict:
+        _, session = self._active_session(drill_id)
+        in_tx = session.state().b_in_tx
+        try:
+            result = session.b_query(sql)
+        except SQLError as exc:
+            self._record(drill_id, "B", "QUERY", sql=sql.strip(), ok=False,
+                         detail=str(exc))
+            raise
+        payload = result.to_jsonable()
+        self._record(
+            drill_id, "B", "QUERY", sql=sql.strip(), query=payload,
+            detail=("读事务内查询（沿用同一快照，看不到别人的新提交）" if in_tx
+                    else "自动提交查询（读到最新已提交数据）"))
+        return payload
+
+    def drill_b_roster(self, drill_id: str) -> dict:
+        _, session = self._active_session(drill_id)
+        in_tx = session.state().b_in_tx
+        result = session.b_roster()
+        payload = result.to_jsonable()
+        self._record(
+            drill_id, "B", "ROSTER", sql=ROSTER_SQL, query=payload,
+            detail=("读事务内查看选课名单（快照视图）" if in_tx
+                    else "查看选课名单（最新已提交视图）"))
+        return payload
+
+    # ------------------------------------------------------------------
+    # 演练工作台聚合数据
+    # ------------------------------------------------------------------
+    def drill_detail(self, drill_id: str) -> dict:
+        with self.lock:
+            row = self._get_drill_row(drill_id)
+            branch = self.get_branch(row["origin_branch_id"])
+            data = {
+                "drill": dict(row),
+                "origin_branch_name": branch["name"],
+                "actions": self.list_drill_actions(drill_id),
+                "session": None,
+                "tables": None,
+            }
+            session = self.sessions.get(drill_id)
+            if row["status"] == "active":
+                if session is not None:
+                    st = session.state()
+                    data["session"] = {
+                        "a_in_tx": st.a_in_tx,
+                        "b_in_tx": st.b_in_tx,
+                    }
+                    data["tables"] = {
+                        k: v.to_jsonable()
+                        for k, v in session.latest_tables().items()}
+                else:
+                    # 中断态：直接只读打开练习库展示落盘的最后状态
+                    practice = Path(row["db_path"])
+                    if practice.exists():
+                        conn = connect(practice)
+                        try:
+                            data["tables"] = {
+                                k: v.to_jsonable()
+                                for k, v in dump_tables(conn).items()}
+                        finally:
+                            conn.close()
+                    else:
+                        # 练习库文件缺失（如被外部清理）：提示走“从原节点重开”
+                        data["missing_db"] = True
+            return data

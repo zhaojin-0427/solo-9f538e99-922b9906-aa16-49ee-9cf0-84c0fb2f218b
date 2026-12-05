@@ -10,6 +10,13 @@ from .database import SQLError
 from .store import Store
 
 
+def _str_field(payload: dict, key: str, default: str = "") -> str:
+    """从 JSON 负载取字符串字段；非字符串（dict/list/数字等）一律回退默认值，
+    避免下游 .strip() 抛出 AttributeError 变成 500。"""
+    value = payload.get(key, default)
+    return value if isinstance(value, str) else default
+
+
 def create_app() -> Flask:
     app = Flask(__name__)
     store = Store()
@@ -80,11 +87,26 @@ def create_app() -> Flask:
         return render_template("stats.html", stats=store.stats())
 
     # ------------------------------------------------------------------
+    # 事务演练页面
+    # ------------------------------------------------------------------
+    @app.get("/drills")
+    def drills_page():
+        return render_template(
+            "drills.html",
+            drills=store.list_drills(),
+            branches=store.list_branches())
+
+    @app.get("/drills/<drill_id>")
+    def drill_page(drill_id: str):
+        data = store.drill_detail(drill_id)
+        return render_template("drill.html", data=data)
+
+    # ------------------------------------------------------------------
     # JSON API
     # ------------------------------------------------------------------
     @app.post("/api/branches/<branch_id>/execute")
     def api_execute(branch_id: str):
-        sql = (request.json or {}).get("sql", "")
+        sql = _str_field(request.json or {}, "sql")
         try:
             result = store.execute_step(branch_id, sql)
         except SQLError as exc:
@@ -93,7 +115,7 @@ def create_app() -> Flask:
 
     @app.post("/api/branches/<branch_id>/fork/<int:seq>")
     def api_fork(branch_id: str, seq: int):
-        name = (request.json or {}).get("name", "")
+        name = _str_field(request.json or {}, "name")
         try:
             result = store.fork(branch_id, seq, name)
         except SQLError as exc:
@@ -115,7 +137,7 @@ def create_app() -> Flask:
         payload = request.json or {}
         try:
             result = store.create_handout(
-                payload.get("title", ""),
+                _str_field(payload, "title"),
                 payload.get("items", []),
             )
         except SQLError as exc:
@@ -125,6 +147,113 @@ def create_app() -> Flask:
     @app.get("/api/stats")
     def api_stats():
         return jsonify({"ok": True, "result": store.stats()})
+
+    # ---- 事务演练 API ----
+    @app.post("/api/branches/<branch_id>/drills/<int:seq>")
+    def api_create_drill(branch_id: str, seq: int):
+        name = _str_field(request.json or {}, "name")
+        try:
+            result = store.create_drill(branch_id, seq, name)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": result})
+
+    @app.get("/api/drills/<drill_id>")
+    def api_drill_detail(drill_id: str):
+        try:
+            return jsonify({"ok": True, "result": store.drill_detail(drill_id)})
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.post("/api/drills/<drill_id>/resume")
+    def api_drill_resume(drill_id: str):
+        try:
+            result = store.resume_drill(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": result})
+
+    @app.post("/api/drills/<drill_id>/restart")
+    def api_drill_restart(drill_id: str):
+        try:
+            result = store.restart_drill(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": result})
+
+    @app.post("/api/drills/<drill_id>/finish")
+    def api_drill_finish(drill_id: str):
+        try:
+            store.finish_drill(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": {}})
+
+    @app.post("/api/drills/<drill_id>/a/begin")
+    def api_drill_a_begin(drill_id: str):
+        try:
+            store.drill_a_begin(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": {}})
+
+    @app.post("/api/drills/<drill_id>/a/execute")
+    def api_drill_a_execute(drill_id: str):
+        sql = _str_field(request.json or {}, "sql")
+        try:
+            result = store.drill_a_execute(drill_id, sql)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": result})
+
+    @app.post("/api/drills/<drill_id>/a/commit")
+    def api_drill_a_commit(drill_id: str):
+        try:
+            store.drill_a_commit(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": {}})
+
+    @app.post("/api/drills/<drill_id>/a/rollback")
+    def api_drill_a_rollback(drill_id: str):
+        try:
+            store.drill_a_rollback(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": {}})
+
+    @app.post("/api/drills/<drill_id>/b/begin-read")
+    def api_drill_b_begin_read(drill_id: str):
+        try:
+            store.drill_b_begin_read(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": {}})
+
+    @app.post("/api/drills/<drill_id>/b/end-read")
+    def api_drill_b_end_read(drill_id: str):
+        try:
+            store.drill_b_end_read(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": {}})
+
+    @app.post("/api/drills/<drill_id>/b/query")
+    def api_drill_b_query(drill_id: str):
+        sql = _str_field(request.json or {}, "sql")
+        try:
+            result = store.drill_b_query(drill_id, sql)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": result})
+
+    @app.post("/api/drills/<drill_id>/b/roster")
+    def api_drill_b_roster(drill_id: str):
+        try:
+            result = store.drill_b_roster(drill_id)
+        except SQLError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "result": result})
 
     @app.errorhandler(404)
     def not_found(_err):
@@ -159,5 +288,10 @@ def create_app() -> Flask:
                 return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
             size /= 1024
         return f"{size:.1f} GB"
+
+    @app.template_filter("dt")
+    def fmt_dt(value: float) -> str:
+        from datetime import datetime
+        return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
 
     return app
